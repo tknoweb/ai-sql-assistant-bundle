@@ -26,6 +26,10 @@ class ResultManager
     // Rows of an Excel export, far above the display limit but still bounded, the query having to run again for the export
     public const MAX_EXPORTED_ROWS = 100000;
 
+    // Shade of the palette at each round of it, mixed with black when negative and with white when positive: a pie of up to five times as many slices as
+    // the palette has colors keeps a color of its own for each slice
+    private const CHART_SHADES = [0.0, -0.35, 0.35, -0.6, 0.6];
+
     public function __construct(
         private readonly TranslatorInterface $translator,
         private readonly ChartBuilderInterface $chartBuilder,
@@ -86,20 +90,24 @@ class ResultManager
             default => Chart::TYPE_BAR,
         };
         $valueColumns = Chart::TYPE_PIE === $type ? array_slice($chart['valueColumns'], 0, 1) : $chart['valueColumns'];
-        $palette = $this->chartPalette;
 
         $datasets = [];
         foreach ($valueColumns as $index => $column) {
-            $color = $palette[$index % count($palette)];
-            $datasets[] = [
+            $color = $this->getChartColor($index);
+            $dataset = [
                 'label' => $this->getColumnLabel($column),
                 // A pie chart colors each slice, the other ones each series
                 'backgroundColor' => Chart::TYPE_PIE === $type
-                    ? array_map(fn (int $rowIndex) => $palette[$rowIndex % count($palette)], array_keys($rows))
+                    ? array_map(fn (int $rowIndex) => $this->getChartColor($rowIndex), array_keys($rows))
                     : $color,
                 'borderColor' => $color,
                 'data' => array_map(fn (array $row) => is_numeric($row[$column]) ? (float) $row[$column] : null, $rows),
             ];
+            // Between the slices of a pie, the border of Chart.js (white, unless the options of the configuration change it) rather than the color of the first slice
+            if (Chart::TYPE_PIE === $type) {
+                unset($dataset['borderColor']);
+            }
+            $datasets[] = $dataset;
         }
 
         return $this->chartBuilder->createChart($type)
@@ -109,12 +117,35 @@ class ResultManager
             ])
             // The options of the "chart" configuration come on top, to write the values next to each point with the datalabels plugin, for instance
             ->setOptions(array_replace_recursive([
+                // Chart.js draws a pie as high as it is wide, higher than the messages around it in a wide column: the proportion of the other charts instead
+                ...(Chart::TYPE_PIE === $type ? ['aspectRatio' => 2] : []),
                 'plugins' => [
                     'legend' => [
                         'position' => 'bottom',
                     ],
                 ],
             ], $this->chartOptions));
+    }
+
+    /**
+     * Color of the series or slice of rank $index: the palette, then darker and lighter shades of it at each new round (CHART_SHADES), so that the slices of a
+     * large pie stay apart. A color the palette does not give in hexadecimal (#rgb or #rrggbb) is repeated as it is.
+     */
+    private function getChartColor(int $index): string
+    {
+        $color = $this->chartPalette[$index % count($this->chartPalette)];
+        $shade = self::CHART_SHADES[intdiv($index, count($this->chartPalette)) % count(self::CHART_SHADES)];
+        if (0.0 === $shade || !preg_match('/^#([0-9a-f]{3}|[0-9a-f]{6})$/i', $color, $matches)) {
+            return $color;
+        }
+
+        $hexadecimal = 3 === strlen($matches[1]) ? preg_replace('/./', '$0$0', $matches[1]) : $matches[1];
+        $target = $shade < 0 ? 0 : 255;
+
+        return '#'.implode('', array_map(
+            fn (string $channel) => sprintf('%02x', (int) round(hexdec($channel) + ($target - hexdec($channel)) * abs($shade))),
+            str_split($hexadecimal, 2),
+        ));
     }
 
     /**

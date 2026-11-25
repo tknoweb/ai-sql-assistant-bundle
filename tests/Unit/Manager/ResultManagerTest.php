@@ -81,8 +81,55 @@ class ResultManagerTest extends TestCase
 
         $this->assertSame(Chart::TYPE_PIE, $chart->getType());
         $this->assertCount(1, $chart->getData()['datasets'], 'A pie chart draws a single series.');
-        $this->assertSame(['#111111', '#222222', '#111111'], $chart->getData()['datasets'][0]['backgroundColor']);
+        $this->assertSame(['#111111', '#222222', '#0b0b0b'], $chart->getData()['datasets'][0]['backgroundColor']);
         $this->assertSame(Chart::TYPE_BAR, $this->createResultManager()->createChart($rows, ['type' => 'bar', 'labelColumn' => 'status', 'valueColumns' => ['n']])->getType());
+    }
+
+    public function testShadesThePaletteAtEachNewRound(): void
+    {
+        $rows = array_map(fn (int $n) => ['label' => 'Slice '.$n, 'n' => $n], range(1, 11));
+
+        $colors = $this->createResultManager()->createChart($rows, ['type' => 'pie', 'labelColumn' => 'label', 'valueColumns' => ['n']])->getData()['datasets'][0]['backgroundColor'];
+
+        // The palette, then darker (35% of black), lighter (35% of white), darker still (60%), lighter still (60%), then the palette again
+        $this->assertSame([
+            '#111111', '#222222',
+            '#0b0b0b', '#161616',
+            '#646464', '#6f6f6f',
+            '#070707', '#0e0e0e',
+            '#a0a0a0', '#a7a7a7',
+            '#111111',
+        ], $colors);
+
+        // A short hexadecimal color is shaded as well, any other one repeated as it is
+        $colors = $this->createResultManager(palette: ['#123', 'rebeccapurple'])
+            ->createChart(array_slice($rows, 0, 4), ['type' => 'pie', 'labelColumn' => 'label', 'valueColumns' => ['n']])
+            ->getData()['datasets'][0]['backgroundColor'];
+        $this->assertSame(['#123', 'rebeccapurple', '#0b1621', 'rebeccapurple'], $colors);
+
+        // So is each series of the other charts
+        $series = $this->createResultManager(palette: ['#111111'])
+            ->createChart($rows, ['type' => 'bar', 'labelColumn' => 'label', 'valueColumns' => ['n', 'n']])
+            ->getData()['datasets'];
+        $this->assertSame(['#111111', '#0b0b0b'], array_column($series, 'backgroundColor'));
+    }
+
+    public function testDrawsAPieWithTheProportionAndTheBordersOfChartJs(): void
+    {
+        $rows = [['status' => 'Open', 'n' => 3], ['status' => 'Closed', 'n' => 1]];
+
+        $pie = $this->createResultManager()->createChart($rows, ['type' => 'pie', 'labelColumn' => 'status', 'valueColumns' => ['n']]);
+        $bar = $this->createResultManager()->createChart($rows, ['type' => 'bar', 'labelColumn' => 'status', 'valueColumns' => ['n']]);
+
+        // As wide as high by default in Chart.js, a pie gets the proportion of the other charts, which keep the default one
+        $this->assertSame(2, $pie->getOptions()['aspectRatio']);
+        $this->assertArrayNotHasKey('aspectRatio', $bar->getOptions());
+        // Its slices keep the border of Chart.js rather than the color of the first one, a bar its own color
+        $this->assertArrayNotHasKey('borderColor', $pie->getData()['datasets'][0]);
+        $this->assertSame('#111111', $bar->getData()['datasets'][0]['borderColor']);
+
+        // The options of the configuration still come on top
+        $this->assertSame(1, $this->createResultManager(['aspectRatio' => 1])->createChart($rows, ['type' => 'pie', 'labelColumn' => 'status', 'valueColumns' => ['n']])->getOptions()['aspectRatio']);
     }
 
     public function testExportsAnExcelFileThatRunsNoFormula(): void
@@ -125,7 +172,7 @@ class ResultManagerTest extends TestCase
         }
     }
 
-    private function createResultManager(): ResultManager
+    private function createResultManager(array $chartOptions = ['plugins' => ['datalabels' => ['display' => true]]], array $palette = self::PALETTE): ResultManager
     {
         $translator = new Translator('en');
         $translator->addLoader('array', new ArrayLoader());
@@ -138,8 +185,8 @@ class ResultManagerTest extends TestCase
             ['store_status' => StoreStatus::class],
             'messages',
             'column',
-            self::PALETTE,
-            ['plugins' => ['datalabels' => ['display' => true]]],
+            $palette,
+            $chartOptions,
         );
     }
 }
