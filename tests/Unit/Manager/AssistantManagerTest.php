@@ -52,10 +52,10 @@ class AssistantManagerTest extends AssistantManagerTestCase
         $turn = $this->createAssistantManager()->continueConversation([], self::MODEL_KEY, 'Hi');
 
         $this->assertSame([
-            ['role' => 'user', 'content' => 'Hi'],
+            ['role' => 'user', 'content' => 'Hi', 'date' => self::TODAY],
             ['role' => 'assistant', 'provider' => 'scripted', 'message' => ScriptedModelProvider::text('Hello')],
         ], $turn['history']);
-        $this->assertSame([['type' => AssistantManager::EVENT_TEXT, 'text' => 'Hello']], $turn['events']);
+        $this->assertSame([['type' => AssistantManager::EVENT_TEXT, 'text' => 'Hello', 'sources' => []]], $turn['events']);
         $this->assertSame(self::MODEL_ID, $this->provider->calls[0]['model']);
         $this->assertSame(16000, $this->provider->calls[0]['maxTokens']);
     }
@@ -442,7 +442,7 @@ class AssistantManagerTest extends AssistantManagerTestCase
         $this->provider->queue(ScriptedModelProvider::question('toolu_q11', 'Question 11?', ['Yes', 'No']), ScriptedModelProvider::text('I applied the default rules.'));
         $turn = $assistantManager->continueConversation($history, self::MODEL_KEY, 'Yes');
 
-        $this->assertSame([['type' => AssistantManager::EVENT_TEXT, 'text' => 'I applied the default rules.']], $turn['events']);
+        $this->assertSame([['type' => AssistantManager::EVENT_TEXT, 'text' => 'I applied the default rules.', 'sources' => []]], $turn['events']);
         $refusal = $turn['history'][count($turn['history']) - 2]['content'][0];
         $this->assertSame('toolu_q11', $refusal['toolUseID']);
         $this->assertTrue($refusal['isError']);
@@ -640,9 +640,9 @@ class AssistantManagerTest extends AssistantManagerTestCase
             ['type' => AssistantManager::EVENT_USER_MESSAGE, 'text' => 'How many stores?'],
             ['type' => AssistantManager::EVENT_QUESTION, 'toolUseId' => 'toolu_q', 'question' => 'Which year?', 'options' => ['2025', '2024']],
             ['type' => AssistantManager::EVENT_USER_MESSAGE, 'text' => '2025'],
-            ['type' => AssistantManager::EVENT_QUERY, 'toolUseId' => 'toolu_bad', 'title' => 'Bad', 'interpretation' => 'I counted the stores that were asked for.', 'sql' => 'SELECT nme FROM store', 'error' => "The query failed: Unknown column 'nme'"],
-            ['type' => AssistantManager::EVENT_QUERY, 'toolUseId' => 'toolu_good', 'title' => 'Stores', 'interpretation' => 'I counted the stores open in 2025.', 'sql' => 'SELECT COUNT(*) AS n FROM store', 'error' => null],
-            ['type' => AssistantManager::EVENT_TEXT, 'text' => 'There they are.'],
+            ['type' => AssistantManager::EVENT_QUERY, 'toolUseId' => 'toolu_bad', 'tool' => null, 'title' => 'Bad', 'interpretation' => 'I counted the stores that were asked for.', 'sql' => 'SELECT nme FROM store', 'error' => "The query failed: Unknown column 'nme'"],
+            ['type' => AssistantManager::EVENT_QUERY, 'toolUseId' => 'toolu_good', 'tool' => null, 'title' => 'Stores', 'interpretation' => 'I counted the stores open in 2025.', 'sql' => 'SELECT COUNT(*) AS n FROM store', 'error' => null],
+            ['type' => AssistantManager::EVENT_TEXT, 'text' => 'There they are.', 'sources' => []],
         ], $assistantManager->getTimeline($history));
 
         $this->assertSame([AssistantManager::TOOL_ASK_USER => 1, AssistantManager::TOOL_RUN_QUERY => 2], $assistantManager->getToolCallCounts($history));

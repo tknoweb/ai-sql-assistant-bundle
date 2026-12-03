@@ -101,6 +101,7 @@ class AnthropicProviderTest extends TestCase
             'stop_sequence' => ModelMessage::STOP_END,
             'refusal' => ModelMessage::STOP_REFUSAL,
             'max_tokens' => ModelMessage::STOP_MAX_TOKENS,
+            'pause_turn' => ModelMessage::STOP_PAUSE,
             // A tool use stop without any tool call has nothing to run
             'tool_use' => ModelMessage::STOP_END,
         ];
@@ -141,6 +142,68 @@ class AnthropicProviderTest extends TestCase
         $this->assertSame($this->sortKeys(['type' => 'tool_result', 'tool_use_id' => 'toolu_q', 'content' => 'The query failed: syntax error', 'is_error' => true]), $this->sortKeys($messages[4]['content'][0]));
     }
 
+    public function testOffersTheWebSearchOnlyWhenItIsAllowed(): void
+    {
+        $this->responses[] = $this->createMessageResponse([['type' => 'text', 'text' => 'Hello']], 'end_turn');
+        $this->responses[] = $this->createMessageResponse([['type' => 'text', 'text' => 'Hello']], 'end_turn');
+
+        $this->createProvider()->createMessage('claude-sonnet-5', [], [['role' => 'user', 'content' => 'Hi']], self::TOOLS, 1000);
+        $this->createProvider(webSearchMaxUses: 5)->createMessage('claude-sonnet-5', [], [['role' => 'user', 'content' => 'Hi']], self::TOOLS, 1000);
+
+        $this->assertSame(['run_query'], array_column($this->requests[0]['body']['tools'], 'name'));
+        $webSearch = $this->requests[1]['body']['tools'][1];
+        $this->assertSame(['max_uses' => 5, 'name' => 'web_search', 'type' => 'web_search_20250305'], $this->sortKeys(array_intersect_key($webSearch, array_flip(['type', 'name', 'max_uses']))));
+    }
+
+    public function testReadsAnAnswerCitingWebPagesAndSendsItsSearchBackUnchanged(): void
+    {
+        $citation = fn (string $url, string $title) => ['type' => 'web_search_result_location', 'url' => $url, 'title' => $title, 'cited_text' => 'Cited text.', 'encrypted_index' => 'index_'.$title];
+        $content = [
+            ['type' => 'text', 'text' => 'I search the regulation.'],
+            ['type' => 'server_tool_use', 'id' => 'srvtoolu_1', 'name' => 'web_search', 'input' => ['query' => 'automatic door periodic control']],
+            ['type' => 'web_search_tool_result', 'tool_use_id' => 'srvtoolu_1', 'content' => [
+                ['type' => 'web_search_result', 'url' => 'https://www.legifrance.gouv.fr/a', 'title' => 'Order', 'encrypted_content' => 'encrypted_1', 'page_age' => null],
+            ]],
+            ['type' => 'text', 'text' => 'An automatic door ', 'citations' => null],
+            ['type' => 'text', 'text' => 'is controlled every six months', 'citations' => [$citation('https://www.legifrance.gouv.fr/a', 'Order')]],
+            ['type' => 'text', 'text' => ', by a competent person.', 'citations' => [$citation('https://www.inrs.fr/b', ''), $citation('https://www.legifrance.gouv.fr/a', 'Order')]],
+        ];
+        $this->responses[] = $this->createMessageResponse($content, 'end_turn', ['input_tokens' => 10, 'output_tokens' => 5, 'server_tool_use' => ['web_search_requests' => 1, 'web_fetch_requests' => 0]]);
+        $provider = $this->createProvider(webSearchMaxUses: 5);
+
+        $message = $provider->createMessage('claude-sonnet-5', [], [['role' => 'user', 'content' => 'Automatic doors?']], self::TOOLS, 1000);
+
+        // The consecutive texts cut at each citation form a single text, the search separating it from the text written before it
+        $this->assertSame(['I search the regulation.', 'An automatic door is controlled every six months, by a competent person.'], $message->texts);
+        // Each page once, a page without title shown by its address
+        $this->assertSame([[], [
+            ['url' => 'https://www.legifrance.gouv.fr/a', 'title' => 'Order'],
+            ['url' => 'https://www.inrs.fr/b', 'title' => 'https://www.inrs.fr/b'],
+        ]], $message->sources);
+        $this->assertSame(1, $message->webSearchRequests);
+        $this->assertNull($message->toolCall);
+        $this->assertSame(ModelMessage::STOP_END, $message->stopReason);
+
+        $readMessage = $provider->readMessage(json_decode(json_encode($message->raw), true));
+        $this->assertSame($message->texts, $readMessage->texts);
+        $this->assertSame($message->sources, $readMessage->sources);
+
+        // The search, its encrypted results and the encrypted indexes of the citations go back as they were received
+        $history = json_decode(json_encode([
+            ['role' => 'user', 'content' => 'Automatic doors?'],
+            ['role' => 'assistant', 'provider' => 'anthropic', 'message' => $message->raw],
+            ['role' => 'user', 'content' => 'And the gates?'],
+        ], JSON_THROW_ON_ERROR), true);
+        $this->responses[] = $this->createMessageResponse([['type' => 'text', 'text' => 'The same.']], 'end_turn');
+        $provider->createMessage('claude-sonnet-5', [], $history, self::TOOLS, 1000);
+
+        $sentContent = $this->requests[1]['body']['messages'][1]['content'];
+        $this->assertSame(['text', 'server_tool_use', 'web_search_tool_result', 'text', 'text', 'text'], array_column($sentContent, 'type'));
+        $this->assertSame('encrypted_1', $sentContent[2]['content'][0]['encrypted_content']);
+        $this->assertSame('index_Order', $sentContent[4]['citations'][0]['encrypted_index']);
+        $this->assertSame(['query' => 'automatic door periodic control'], $sentContent[1]['input']);
+    }
+
     public function testTurnsAnApiErrorIntoAProviderException(): void
     {
         $this->responses[] = new MockResponse(json_encode(['type' => 'error', 'error' => ['type' => 'authentication_error', 'message' => 'invalid x-api-key']]), [
@@ -164,7 +227,7 @@ class AnthropicProviderTest extends TestCase
         $this->createProvider()->createMessage('claude-sonnet-5', [], [['role' => 'user', 'content' => 'Hi']], [], 1000);
     }
 
-    private function createProvider(?string $effort = 'medium', bool $thinking = true, bool $serverFallback = true): AnthropicProvider
+    private function createProvider(?string $effort = 'medium', bool $thinking = true, bool $serverFallback = true, int $webSearchMaxUses = 0): AnthropicProvider
     {
         $httpClient = new MockHttpClient(function (string $method, string $url, array $options) {
             $this->requests[] = ['url' => $url, 'body' => json_decode($options['body'] ?? 'null', true), 'headers' => $options['headers'] ?? []];
@@ -177,7 +240,7 @@ class AnthropicProviderTest extends TestCase
             return $response;
         });
 
-        return new AnthropicProvider(new Client(apiKey: 'test-key', requestOptions: ['transporter' => new Psr18Client($httpClient), 'maxRetries' => 0]), $effort, $thinking, $serverFallback);
+        return new AnthropicProvider(new Client(apiKey: 'test-key', requestOptions: ['transporter' => new Psr18Client($httpClient), 'maxRetries' => 0]), $effort, $thinking, $serverFallback, $webSearchMaxUses);
     }
 
     private function createMessageResponse(array $content, string $stopReason, array $usage = ['input_tokens' => 10, 'output_tokens' => 5], string $model = 'claude-sonnet-5'): MockResponse

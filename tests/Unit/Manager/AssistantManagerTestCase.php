@@ -3,6 +3,7 @@
 namespace Tknoweb\AiSqlAssistantBundle\Tests\Unit\Manager;
 
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Clock\MockClock;
 use Symfony\Component\DependencyInjection\ServiceLocator;
 use Tknoweb\AiSqlAssistantBundle\Contract\ReferentialProviderInterface;
 use Tknoweb\AiSqlAssistantBundle\Manager\AssistantManager;
@@ -27,6 +28,9 @@ abstract class AssistantManagerTestCase extends TestCase
         self::MODEL_ID => ['input' => 2.0, 'output' => 10.0, 'cacheWrite' => 2.5, 'cacheRead' => 0.2],
         'fallback-model' => ['input' => 1.0, 'output' => 5.0, 'cacheWrite' => 1.0, 'cacheRead' => 0.1],
     ];
+
+    // Day of the requests of the tests, given by the clock of the assistant
+    protected const TODAY = '2026-12-02';
 
     protected ScriptedModelProvider $provider;
     // Test stubs, replaced by mocks in the tests that check how they are called
@@ -57,6 +61,7 @@ abstract class AssistantManagerTestCase extends TestCase
         string $defaultModelKey = self::MODEL_KEY,
         array $prices = self::PRICES,
         bool $reportEmptyResults = false,
+        array $tools = [],
     ): AssistantManager {
         $promptManager = $this->createStub(PromptManager::class);
         $promptManager->method('getSystemTexts')->willReturn(self::SYSTEM_TEXTS);
@@ -73,6 +78,8 @@ abstract class AssistantManagerTestCase extends TestCase
             $defaultModelKey,
             $referentialProvider,
             $reportEmptyResults,
+            $tools,
+            new MockClock(self::TODAY.' 10:00:00'),
         );
     }
 

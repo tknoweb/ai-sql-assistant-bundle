@@ -94,6 +94,8 @@ class ScriptedModelProvider implements ModelProviderInterface
             outputTokens: $raw['usage']['output'],
             cacheCreationInputTokens: $raw['usage']['cacheWrite'],
             cacheReadInputTokens: $raw['usage']['cacheRead'],
+            sources: $raw['sources'] ?? [],
+            webSearchRequests: $raw['usage']['webSearch'] ?? 0,
         );
     }
 }

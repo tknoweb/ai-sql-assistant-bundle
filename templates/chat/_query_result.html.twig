@@ -3,6 +3,12 @@
     {% if query.error is not null %}
         <div class="alert alert-warning mb-0">{{ 'queryFailed'|trans }}</div>
     {% else %}
+        {# A tool of the application gives its title and its interpretation with its result #}
+        {% if (query.tool ?? null) is not null %}
+            <h3 class="h6 mb-1">{{ query.title }}</h3>
+            <p class="text-body-secondary mb-3">{{ query.interpretation }}</p>
+        {% endif %}
+
         {# Every format the result allows, the one the assistant picked from the request first: switching between them never calls the assistant again #}
         {% set tabPrefix = 'ai-sql-assistant-' ~ query.toolUseId %}
         {% set activeOutput = query.output == 'excel' ? 'table' : query.output %}

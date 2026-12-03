@@ -9,6 +9,7 @@ use Tknoweb\AiSqlAssistantBundle\Manager\EvaluationManager;
 use Tknoweb\AiSqlAssistantBundle\Manager\PromptManager;
 use Tknoweb\AiSqlAssistantBundle\Provider\ModelMessage;
 use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\ScriptedModelProvider;
+use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\StoreTool;
 
 /**
  * The evaluation of the assistant: the checks of the test cases, the simulated user, the grading and the files of the report, on a scripted provider.
@@ -49,6 +50,10 @@ class EvaluationManagerTest extends AssistantManagerTestCase
             'The test case "store-count" needs a question, expectQuestion and expectQuery.' => [['expectQuestion' => 'yes'] + self::CASE],
             'The test case "store-count" expects an unknown output "pdf".' => [['expectedOutput' => 'pdf'] + self::CASE],
             'The test case "store-count" holds an invalid SQL pattern "COUNT(".' => [['sqlMustContain' => ['COUNT(']] + self::CASE],
+            'The test case "store-count" holds an invalid text pattern "door(".' => [['textMustContain' => ['door(']] + self::CASE],
+            'The test case "store-count" needs an expectTool that is the name of a tool of the application.' => [['expectTool' => ''] + self::CASE],
+            'The test case "store-count" checks the input of a tool without naming it in expectTool.' => [['toolInputMustContain' => ['Lyon']] + self::CASE],
+            'The test case "store-count" needs an expectWebSearch that is a boolean.' => [['expectWebSearch' => 'yes'] + self::CASE],
             'The test case "store-count" needs a maxToolCalls that is a positive or zero integer.' => [['maxToolCalls' => -1] + self::CASE],
         ];
 
@@ -104,7 +109,7 @@ class EvaluationManagerTest extends AssistantManagerTestCase
         ]);
 
         $grading = $evaluationManager->grade(self::CASE, $passingRun);
-        $this->assertSame(['pass' => 1.0, 'clarification' => 1.0, 'query' => 1.0, 'sql' => 1.0, 'output' => 1.0, 'referential' => 1.0, 'tools' => 1.0], $grading['grade']);
+        $this->assertSame(['pass' => 1.0, 'clarification' => 1.0, 'query' => 1.0, 'sql' => 1.0, 'output' => 1.0, 'referential' => 1.0, 'tools' => 1.0, 'applicationTool' => 1.0, 'webSearch' => 1.0, 'text' => 1.0], $grading['grade']);
         $this->assertSame(1.0, $evaluationManager->grade(['maxToolCalls' => 3] + self::CASE, $passingRun)['grade']['tools'], 'The question and the two queries fit in three calls.');
         $this->assertSame(1, $grading['details']['questionCount']);
         $this->assertSame(2, $grading['details']['queryCount']);
@@ -162,6 +167,52 @@ class EvaluationManagerTest extends AssistantManagerTestCase
         $this->assertSame(1.0, $grade['query'], 'No query ran, only the tool budget tells the useless search apart.');
         $this->assertSame(0.0, $grade['tools']);
         $this->assertSame(0.0, $grade['pass']);
+    }
+
+    public function testGradesTheToolOfTheApplicationTheWebSearchAndTheText(): void
+    {
+        $toolCase = [
+            'id' => 'stores-lyon',
+            'question' => 'Which stores in Lyon?',
+            'expectQuestion' => false,
+            'expectQuery' => false,
+            'expectTool' => StoreTool::NAME,
+            'toolInputMustContain' => ['"city":"Lyon"'],
+            'textMustContain' => ['closest'],
+        ];
+        $evaluationManager = $this->createEvaluationManager(tools: [new StoreTool()]);
+        $this->provider->queue(
+            ScriptedModelProvider::toolCall('toolu_t', StoreTool::NAME, ['city' => 'Lyon', 'mode' => null]),
+            ScriptedModelProvider::text('The closest store is shown first.'),
+        );
+        $run = $evaluationManager->runCase($toolCase, self::MODEL_KEY, 300);
+
+        $grading = $evaluationManager->grade($toolCase, $run);
+        // The tool is no query: a case expecting none still passes when the tool ran
+        $this->assertSame(1.0, $grading['grade']['pass'], json_encode($grading));
+        $this->assertSame(['city' => 'Lyon', 'mode' => null], $grading['details']['lastToolInput']);
+        $this->assertSame(0, $grading['details']['queryCount']);
+
+        $this->assertSame(0.0, $evaluationManager->grade(['toolInputMustContain' => ['"city":"Paris"']] + $toolCase, $run)['grade']['applicationTool']);
+        $this->assertSame(0.0, $evaluationManager->grade(['expectTool' => 'other_tool'] + $toolCase, $run)['grade']['applicationTool']);
+        $this->assertSame(0.0, $evaluationManager->grade(['textMustContain' => ['farthest']] + $toolCase, $run)['grade']['text']);
+        $this->assertSame(['farthest'], $evaluationManager->grade(['textMustContain' => ['farthest']] + $toolCase, $run)['details']['missingTextPatterns']);
+
+        // A failed call of the tool does not count as its run
+        $this->provider->queue(
+            ScriptedModelProvider::toolCall('toolu_e', StoreTool::NAME, ['city' => 'Lyon', 'mode' => 'error']),
+            ScriptedModelProvider::text('That city is unknown.'),
+        );
+        $this->assertSame(0.0, $evaluationManager->grade($toolCase, $evaluationManager->runCase($toolCase, self::MODEL_KEY, 300))['grade']['applicationTool']);
+
+        // The web searches of the API, counted in the usage of the run
+        $doorCase = ['id' => 'doors', 'question' => 'What is an automatic door?', 'expectQuestion' => false, 'expectQuery' => false, 'expectWebSearch' => true, 'maxToolCalls' => 0];
+        $this->provider->queue(ScriptedModelProvider::answer(['An automatic door opens by itself.'], null, ModelMessage::STOP_END, usage: ['webSearch' => 2]));
+        $run = $evaluationManager->runCase($doorCase, self::MODEL_KEY, 300);
+        $grading = $evaluationManager->grade($doorCase, $run);
+        $this->assertSame(1.0, $grading['grade']['pass']);
+        $this->assertSame(2, $grading['details']['webSearchCount']);
+        $this->assertSame(0.0, $evaluationManager->grade(['expectWebSearch' => false] + $doorCase, $run)['grade']['webSearch']);
     }
 
     public function testWritesTheResultsForTheReportAndResumesAfterThem(): void
@@ -222,11 +273,11 @@ class EvaluationManagerTest extends AssistantManagerTestCase
         return $file;
     }
 
-    private function createEvaluationManager(?string $casesFile = 'unused.yaml'): EvaluationManager
+    private function createEvaluationManager(?string $casesFile = 'unused.yaml', array $tools = []): EvaluationManager
     {
         $promptManager = $this->createStub(PromptManager::class);
         $promptManager->method('getSystemTexts')->willReturn(self::SYSTEM_TEXTS);
 
-        return new EvaluationManager($this->createAssistantManager(), $promptManager, $this->filesystem, $casesFile, $this->directory);
+        return new EvaluationManager($this->createAssistantManager(tools: $tools), $promptManager, $this->filesystem, $casesFile, $this->directory);
     }
 }

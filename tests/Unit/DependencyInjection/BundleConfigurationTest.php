@@ -9,6 +9,7 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\DependencyInjection\ServiceLocator;
+use Tknoweb\AiSqlAssistantBundle\Contract\AssistantToolInterface;
 use Tknoweb\AiSqlAssistantBundle\Contract\ReferentialProviderInterface;
 use Tknoweb\AiSqlAssistantBundle\Provider\AnthropicProvider;
 use Tknoweb\AiSqlAssistantBundle\Provider\OpenAiCompatibleProvider;
@@ -50,10 +51,10 @@ class BundleConfigurationTest extends TestCase
 
         // Anthropic cache prices by default, and the full input price for the other APIs unless the model sets them
         $prices = $container->getParameter('tknoweb_ai_sql_assistant.model_prices');
-        $this->assertEqualsWithDelta(['input' => 2.0, 'output' => 10.0, 'cacheWrite' => 2.5, 'cacheRead' => 0.2], $prices['claude-sonnet-5'], 1e-9);
-        $this->assertEqualsWithDelta(['input' => 1.25, 'output' => 10.0, 'cacheWrite' => 1.25, 'cacheRead' => 0.125], $prices['gpt-5'], 1e-9);
-        $this->assertEqualsWithDelta(['input' => 0.0, 'output' => 0.0, 'cacheWrite' => 0.0, 'cacheRead' => 0.0], $prices['llama'], 1e-9);
-        $this->assertEqualsWithDelta(['input' => 1.0, 'output' => 2.0, 'cacheWrite' => 3.0, 'cacheRead' => 1.0], $prices['custom-model'], 1e-9);
+        $this->assertEqualsWithDelta(['input' => 2.0, 'output' => 10.0, 'cacheWrite' => 2.5, 'cacheRead' => 0.2, 'webSearch' => 0.0], $prices['claude-sonnet-5'], 1e-9);
+        $this->assertEqualsWithDelta(['input' => 1.25, 'output' => 10.0, 'cacheWrite' => 1.25, 'cacheRead' => 0.125, 'webSearch' => 0.0], $prices['gpt-5'], 1e-9);
+        $this->assertEqualsWithDelta(['input' => 0.0, 'output' => 0.0, 'cacheWrite' => 0.0, 'cacheRead' => 0.0, 'webSearch' => 0.0], $prices['llama'], 1e-9);
+        $this->assertEqualsWithDelta(['input' => 1.0, 'output' => 2.0, 'cacheWrite' => 3.0, 'cacheRead' => 1.0, 'webSearch' => 0.0], $prices['custom-model'], 1e-9);
 
         $this->assertSame('economical', $container->getParameter('tknoweb_ai_sql_assistant.default_model'));
         $this->assertSame('ROLE_USER', $container->getParameter('tknoweb_ai_sql_assistant.access_attribute'));
@@ -91,7 +92,7 @@ class BundleConfigurationTest extends TestCase
         $this->assertInstanceOf(Definition::class, $client);
         $this->assertSame(Client::class, $client->getClass());
         $this->assertSame(['$apiKey' => 'claude-key', '$baseUrl' => null], $client->getArguments());
-        $this->assertSame(['medium', true, true], array_slice($claude->getArguments(), 1));
+        $this->assertSame(['medium', true, true, 0], array_slice($claude->getArguments(), 1));
 
         $local = $container->getDefinition('tknoweb_ai_sql_assistant.provider.local');
         $this->assertSame(OpenAiCompatibleProvider::class, $local->getClass());
@@ -105,6 +106,36 @@ class BundleConfigurationTest extends TestCase
         $this->assertSame(ServiceLocator::class, $locator->getClass());
         $this->assertSame(['claude', 'openai', 'local', 'custom'], array_keys($locator->getArgument(0)));
         $this->assertEquals(new Reference('tknoweb_ai_sql_assistant.provider.custom'), $locator->getArgument(0)['custom']);
+    }
+
+    public function testTurnsOnTheWebSearchOfAnAnthropicProviderWithItsPrice(): void
+    {
+        $config = self::CONFIG;
+        $config['providers']['claude'] += ['web_search_max_uses' => 5];
+        $container = $this->load($config);
+
+        $this->assertSame(5, $container->getDefinition('tknoweb_ai_sql_assistant.provider.claude')->getArgument(4));
+        // 10 dollars per 1,000 searches by default, only for the models of a provider that searches
+        $prices = $container->getParameter('tknoweb_ai_sql_assistant.model_prices');
+        $this->assertEqualsWithDelta(0.01, $prices['claude-sonnet-5']['webSearch'], 1e-9);
+        $this->assertEqualsWithDelta(0.0, $prices['gpt-5']['webSearch'], 1e-9);
+
+        $config['providers']['claude']['web_search_price'] = 0.02;
+        $this->assertEqualsWithDelta(0.02, $this->load($config)->getParameter('tknoweb_ai_sql_assistant.model_prices')['claude-sonnet-5']['webSearch'], 1e-9);
+    }
+
+    public function testKeepsTheGeneralQuestionsOffUnlessAsked(): void
+    {
+        $this->assertFalse($this->load(self::CONFIG)->getParameter('tknoweb_ai_sql_assistant.general_questions'));
+        $this->assertTrue($this->load(['general_questions' => true] + self::CONFIG)->getParameter('tknoweb_ai_sql_assistant.general_questions'));
+    }
+
+    public function testTagsTheToolsOfTheApplication(): void
+    {
+        $autoconfiguredInstances = $this->load(self::CONFIG)->getAutoconfiguredInstanceof();
+
+        $this->assertArrayHasKey(AssistantToolInterface::class, $autoconfiguredInstances);
+        $this->assertArrayHasKey(TknowebAiSqlAssistantBundle::TOOL_TAG, $autoconfiguredInstances[AssistantToolInterface::class]->getTags());
     }
 
     public function testAliasesTheQueryConnectionAndTheReferentialProvider(): void
@@ -126,6 +157,8 @@ class BundleConfigurationTest extends TestCase
             'unknown provider' => [['models' => ['orphan' => ['provider' => 'missing', 'id' => 'x', 'input_price' => 1, 'output_price' => 1]], 'default_model' => 'orphan'] + self::CONFIG, 'The model "orphan" of the assistant uses an unknown provider "missing".'],
             'unknown default model' => [['default_model' => 'missing'] + self::CONFIG, 'The default model "missing" of the assistant is missing from its "models".'],
             'no connection' => [array_diff_key(self::CONFIG, ['connection' => true]), 'connection'],
+            'web search elsewhere' => [['providers' => ['openai' => ['type' => 'openai_compatible', 'base_url' => 'https://api.openai.com/v1', 'web_search_max_uses' => 3]]] + self::CONFIG, 'Only an "anthropic" provider runs web searches'],
+            'negative web searches' => [['providers' => ['claude' => ['type' => 'anthropic', 'web_search_max_uses' => -1]]] + self::CONFIG, 'web_search_max_uses'],
         ];
 
         foreach ($invalidConfigs as $case => [$config, $expectedMessage]) {

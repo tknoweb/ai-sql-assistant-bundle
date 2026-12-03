@@ -14,9 +14,14 @@ use Symfony\Contracts\Translation\TranslatorInterface;
 class PromptManager
 {
     private const BASE_INSTRUCTIONS_DOCUMENT = __DIR__.'/../../resources/prompt/instructions.md';
-    // Placeholders of the base instructions standing for the SQL dialect of the database and for the decimals a displayed number keeps at most
+    // What the model does with a request needing none of the data, depending on the "general_questions" configuration: refuse it, or answer it when it is about the domain
+    private const OUT_OF_DOMAIN_REFUSED_DOCUMENT = __DIR__.'/../../resources/prompt/out_of_domain_refused.md';
+    private const GENERAL_QUESTIONS_DOCUMENT = __DIR__.'/../../resources/prompt/general_questions.md';
+    // Placeholders of the base instructions standing for the SQL dialect of the database, for the decimals a displayed number keeps at most and for the rules of the requests needing none
+    // of the data
     private const SQL_DIALECT_PLACEHOLDER = '{sql_dialect}';
     private const MAX_DECIMALS_PLACEHOLDER = '{max_decimals}';
+    private const OUT_OF_DOMAIN_RULE_PLACEHOLDER = '{out_of_domain_rule}';
 
     public function __construct(
         private readonly TranslatorInterface $translator,
@@ -30,6 +35,8 @@ class PromptManager
         private readonly string $codedValuesTranslationDomain,
         #[Autowire('%tknoweb_ai_sql_assistant.locale%')]
         private readonly string $locale,
+        #[Autowire('%tknoweb_ai_sql_assistant.general_questions%')]
+        private readonly bool $generalQuestions = false,
     ) {
     }
 
@@ -40,8 +47,12 @@ class PromptManager
     public function getSystemTexts(): array
     {
         $instructions = str_replace(
-            [self::SQL_DIALECT_PLACEHOLDER, self::MAX_DECIMALS_PLACEHOLDER],
-            [$this->queryManager->getDialect()->getName(), (string) $this->queryManager->getMaxDecimals()],
+            [self::SQL_DIALECT_PLACEHOLDER, self::MAX_DECIMALS_PLACEHOLDER, self::OUT_OF_DOMAIN_RULE_PLACEHOLDER],
+            [
+                $this->queryManager->getDialect()->getName(),
+                (string) $this->queryManager->getMaxDecimals(),
+                $this->getDocument($this->generalQuestions ? self::GENERAL_QUESTIONS_DOCUMENT : self::OUT_OF_DOMAIN_REFUSED_DOCUMENT),
+            ],
             $this->getDocument(self::BASE_INSTRUCTIONS_DOCUMENT),
         );
         if (null !== $this->documents['instructions']) {

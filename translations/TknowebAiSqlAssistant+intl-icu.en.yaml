@@ -30,6 +30,7 @@ step:
   searchingDocumentFields: "Searching the document fields for “{text}”…"
   listingValues: Checking the exact values of its filters…
   runningQuery: "Running the query “{title}”…"
+  runningTool: "{title}"
 refusal: "The assistant declined this request. Rephrase it, or contact the administrator if the problem persists."
 interrupted: "The assistant stopped before the end. Send your request again, more precisely if possible."
 showQuery: Show the SQL query
@@ -40,3 +41,4 @@ outputChart: Chart
 outputExcel: Excel
 truncated: "Only the first {max} rows are shown: the Excel export holds them all."
 noResult: No result
+sources: Sources

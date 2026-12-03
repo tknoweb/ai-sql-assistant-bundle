@@ -178,6 +178,8 @@ class TestKernel extends Kernel
         $services->set('logger', NullLogger::class);
         $services->set(ScriptedModelProvider::class)->public();
         $services->set(PublicReferentialProvider::class)->public();
+        // A tool of the application, offered to the model through its interface
+        $services->set(StoreTool::class)->public();
         $services->set(FormKeyVocabulary::class);
         $services->load('Tknoweb\\AiSqlAssistantBundle\\Tests\\Fixtures\\Repository\\', __DIR__.'/Repository');
     }

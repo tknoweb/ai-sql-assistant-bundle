@@ -6,9 +6,11 @@ use Symfony\Bundle\FrameworkBundle\KernelBrowser;
 use Symfony\Component\DomCrawler\Crawler;
 use Symfony\Component\DomCrawler\Form;
 use Tknoweb\AiSqlAssistantBundle\Manager\ConversationManager;
+use Tknoweb\AiSqlAssistantBundle\Provider\ModelMessage;
 use Tknoweb\AiSqlAssistantBundle\Provider\ModelProviderException;
 use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\Entity\Conversation;
 use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\ScriptedModelProvider;
+use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\StoreTool;
 use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\TestKernel;
 
 /**
@@ -201,6 +203,54 @@ class ChatControllerTest extends FunctionalTestCase
         $this->assertSame([['Closed', '1'], ['Open', '2']], $crawler->filter('tbody tr')->each(fn ($row) => $row->filter('td')->each(fn ($cell) => $cell->text())));
         $this->assertCount(1, $crawler->filter('canvas'));
         $this->assertSame($frameUrl.'/excel', $crawler->filter('a[download]')->attr('href'));
+    }
+
+    public function testShowsTheResultOfAToolOfTheApplicationLikeAQuery(): void
+    {
+        $conversation = $this->createConversation('alice', 'Which stores in Lyon?', [
+            ScriptedModelProvider::toolCall('toolu_t', StoreTool::NAME, ['city' => 'Lyon', 'mode' => null]),
+            ScriptedModelProvider::text('Here they are.'),
+        ]);
+        $this->client->loginUser($this->getUser('alice'));
+
+        // Its title and its interpretation come with its result, and it has no SQL to show
+        $crawler = $this->client->request('GET', '/assistant/'.$conversation->getId());
+        $frameUrl = sprintf('/assistant/%d/query/toolu_t', $conversation->getId());
+        $this->assertSame($frameUrl, $crawler->filter('turbo-frame#ai-sql-assistant-query-toolu_t')->attr('src'));
+        $this->assertCount(0, $crawler->filter('.col-lg-9 h3'));
+        $this->assertCount(0, $crawler->filter('pre'));
+
+        $crawler = $this->client->request('GET', $frameUrl);
+        $this->assertResponseIsSuccessful();
+        $this->assertSelectorTextContains('h3', 'Stores of Lyon');
+        $this->assertSelectorTextContains('h3 + p', 'The stores proposed in Lyon, the closest first.');
+        $this->assertSame(['Table'], $crawler->filter('.nav-link')->each(fn ($tab) => trim($tab->text())));
+        $this->assertSame(['Store', 'Distance km'], $crawler->filter('thead th')->each(fn ($header) => $header->text()));
+        $this->assertSame([StoreTool::STORED_VALUE, '2'], $crawler->filter('tbody tr')->first()->filter('td')->each(fn ($cell) => $cell->text()));
+
+        $this->client->request('GET', $frameUrl.'/excel');
+        $this->assertResponseIsSuccessful();
+        $this->assertResponseHeaderSame('Content-Disposition', sprintf('attachment; filename=stores-of-lyon-%s.xlsx', date('Y-m-d')));
+    }
+
+    public function testRendersTheMarkdownOfTheAssistantWithTheWebPagesItCites(): void
+    {
+        $answer = ScriptedModelProvider::answer(["**Automatic** doors open by themselves:\n\n- doors\n- gates\n\n<script>alert(1)</script>"], null, ModelMessage::STOP_END);
+        $answer['sources'] = [[['url' => 'https://www.legifrance.gouv.fr/a', 'title' => 'Order on doors']]];
+        $conversation = $this->createConversation('alice', 'What is an automatic door?', [$answer]);
+        $this->client->loginUser($this->getUser('alice'));
+
+        $crawler = $this->client->request('GET', '/assistant/'.$conversation->getId());
+
+        $bubble = $crawler->filter('.ai-sql-assistant-markdown');
+        $this->assertSame('Automatic', $bubble->filter('strong')->text());
+        $this->assertSame(['doors', 'gates'], $bubble->filter('ul li')->each(fn ($item) => $item->text()));
+        $this->assertCount(0, $crawler->filter('.ai-sql-assistant-markdown script'));
+        $this->assertStringContainsString('<script>alert(1)</script>', $bubble->text());
+        $source = $bubble->filter('ol a');
+        $this->assertSame('Order on doors', $source->text());
+        $this->assertSame('https://www.legifrance.gouv.fr/a', $source->attr('href'));
+        $this->assertSame('_blank', $source->attr('target'));
     }
 
     public function testShowsASingleValueAsASentence(): void

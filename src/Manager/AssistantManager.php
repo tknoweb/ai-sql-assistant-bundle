@@ -3,19 +3,24 @@
 namespace Tknoweb\AiSqlAssistantBundle\Manager;
 
 use Doctrine\DBAL\Exception as DBALException;
+use Psr\Clock\ClockInterface;
 use Psr\Container\ContainerInterface;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Symfony\Component\DependencyInjection\Attribute\AutowireIterator;
+use Tknoweb\AiSqlAssistantBundle\Contract\AssistantToolInterface;
 use Tknoweb\AiSqlAssistantBundle\Contract\ModelProviderInterface;
 use Tknoweb\AiSqlAssistantBundle\Contract\ReferentialProviderInterface;
 use Tknoweb\AiSqlAssistantBundle\Provider\ModelMessage;
 use Tknoweb\AiSqlAssistantBundle\Provider\ToolCall;
+use Tknoweb\AiSqlAssistantBundle\TknowebAiSqlAssistantBundle;
 
 /**
  * Conversation loop of the assistant, on the model API of the provider of each model (see the "providers" configuration of the bundle). The loop is written by hand rather than with a tool
  * runner, because the ask_user tool pauses the conversation until the user answers, which happens in another HTTP request.
- * The model never sees any data: the result of run_query is displayed to the user by the application, and only a SQL error message goes back to the model, plus the fact that a result is
- * empty when the application allows it ("report_empty_results"). The public referentials and the listable values of the application, when it offers some, are the only data it can read, the
- * table descriptions and the catalog of the document fields holding names and labels only.
+ * The model never sees any data: the result of run_query, like the one of a tool of the application (AssistantToolInterface), is displayed to the user by the application, and only a SQL
+ * error message goes back to the model, plus the fact that a result is empty when the application allows it ("report_empty_results"). The public referentials and the listable values of the
+ * application, when it offers some, are the only data it can read, the table descriptions and the catalog of the document fields holding names and labels only. The pages a web search of the
+ * API returns, when a provider offers one, are public pages.
  */
 class AssistantManager
 {
@@ -42,6 +47,7 @@ class AssistantManager
     public const STEP_SEARCHING_DOCUMENT_FIELDS = 'searchingDocumentFields';
     public const STEP_LISTING_VALUES = 'listingValues';
     public const STEP_RUNNING_QUERY = 'runningQuery';
+    public const STEP_RUNNING_TOOL = 'runningTool';
 
     // Formats a query result can be shown in. The model picks the first one from the request, the user can then switch to any other one available for that result.
     public const OUTPUT_TEXT = 'text';
@@ -73,10 +79,22 @@ class AssistantManager
     private const INTERRUPTED_TOOL_RESULT = 'This tool call was not run, the turn was interrupted before it.';
     private const QUESTION_LIMIT_TOOL_RESULT = 'The question limit of this request is reached, this question was not asked: apply the default rules of the dictionary to the notions left, state them in the interpretation, and run the query.';
     private const MISSING_DESCRIPTION_TOOL_RESULT = 'The query was not run: it needs a title, and an interpretation of at least one full sentence, in the language of the user, stating exactly what it counts or lists: period, scope and every rule applied. Call run_query again with them.';
+    private const TOOL_SUCCESS_RESULT = 'The tool ran successfully. Its result is displayed to the user, you cannot see it.';
+    private const EMPTY_TOOL_RESULT = 'The tool ran successfully but found nothing, which is all you learn of its result: tell the user so, and offer to search with other criteria.';
+    private const UNAVAILABLE_TOOL_RESULT = 'This tool is not available anymore.';
 
     // Shortest interpretation taken for the sentence the user reads to check what a query counts: anything shorter is a placeholder ("test"...), not a statement of its period, scope and rules
     private const MIN_INTERPRETATION_LENGTH = 30;
 
+    // Name a tool of the application may take: snake case, as the APIs expect
+    private const TOOL_NAME_PATTERN = '/^[a-z][a-z0-9_]{0,63}$/';
+
+    // Tools of the application, by name, sorted by name so that their definitions stay identical from one request to the next
+    private readonly array $applicationTools;
+
+    /**
+     * $applicationTools are the services implementing AssistantToolInterface. $clock gives the date of each request, which the model reads at its beginning.
+     */
     public function __construct(
         #[Autowire(service: 'tknoweb_ai_sql_assistant.provider_locator')]
         private readonly ContainerInterface $providers,
@@ -94,7 +112,25 @@ class AssistantManager
         private readonly ?ReferentialProviderInterface $referentialProvider = null,
         #[Autowire('%tknoweb_ai_sql_assistant.report_empty_results%')]
         private readonly bool $reportEmptyResults = false,
+        #[AutowireIterator(TknowebAiSqlAssistantBundle::TOOL_TAG)]
+        iterable $applicationTools = [],
+        private readonly ?ClockInterface $clock = null,
     ) {
+        $bundleToolNames = [self::TOOL_ASK_USER, self::TOOL_RUN_QUERY, self::TOOL_SEARCH_PUBLIC_REFERENTIAL, self::TOOL_DESCRIBE_TABLES, self::TOOL_SEARCH_DOCUMENT_FIELDS, self::TOOL_LIST_VALUES];
+        $tools = [];
+        foreach ($applicationTools as $tool) {
+            if (!$tool instanceof AssistantToolInterface) {
+                throw new \LogicException(sprintf('The tool "%s" of the assistant must implement %s.', get_debug_type($tool), AssistantToolInterface::class));
+            }
+
+            $name = $tool->getName();
+            if (!preg_match(self::TOOL_NAME_PATTERN, $name) || in_array($name, $bundleToolNames, true) || isset($tools[$name])) {
+                throw new \LogicException(sprintf('The tool "%s" of the assistant needs a snake case name of its own, different from the tools of the bundle and from the other tools.', $name));
+            }
+            $tools[$name] = $tool;
+        }
+        ksort($tools);
+        $this->applicationTools = $tools;
     }
 
     /**
@@ -133,28 +169,35 @@ class AssistantManager
         };
 
         $pendingQuestion = $this->getLastToolUse($history);
-        $history[] = [
-            'role' => 'user',
-            'content' => null !== $pendingQuestion && self::TOOL_ASK_USER === $pendingQuestion->name
-                ? [$this->getToolResult($pendingQuestion->id, $userInput)]
-                : $userInput,
-        ];
+        $history[] = null !== $pendingQuestion && self::TOOL_ASK_USER === $pendingQuestion->name
+            ? ['role' => 'user', 'content' => [$this->getToolResult($pendingQuestion->id, $userInput)]]
+            // A new request keeps its date, which the model reads at its beginning (getModelHistory()) to understand "this month", "next week"...
+            : ['role' => 'user', 'content' => $userInput, 'date' => $this->getToday()->format('Y-m-d')];
 
         $events = [];
-        $usage = ['models' => [], 'inputTokens' => 0, 'outputTokens' => 0, 'cacheCreationInputTokens' => 0, 'cacheReadInputTokens' => 0, 'cost' => 0.0];
+        $usage = ['models' => [], 'inputTokens' => 0, 'outputTokens' => 0, 'cacheCreationInputTokens' => 0, 'cacheReadInputTokens' => 0, 'cost' => 0.0, 'webSearchRequests' => 0];
 
         $provider = $this->getProvider($model['provider']);
         $step = ['type' => self::STEP_THINKING];
         for ($callCount = 1;; ++$callCount) {
             $onProgress($step);
-            $message = $provider->createMessage($model['id'], $this->promptManager->getSystemTexts(), $history, $this->getToolDefinitions(), self::MAX_TOKENS);
+            $message = $provider->createMessage($model['id'], $this->promptManager->getSystemTexts(), $this->getModelHistory($history), $this->getToolDefinitions(), self::MAX_TOKENS);
             $history[] = ['role' => 'assistant', 'provider' => $model['provider'], 'message' => $message->raw];
             $this->addUsage($usage, $message, $model['id']);
 
-            foreach ($message->texts as $text) {
-                if ('' !== trim($text)) {
-                    $events[] = ['type' => self::EVENT_TEXT, 'text' => $text];
+            foreach ($this->getTextEvents($message) as $event) {
+                $events[] = $event;
+            }
+
+            // A turn of the tools of the API itself (a web search) paused by the API goes on with the paused message sent back as it is
+            if (ModelMessage::STOP_PAUSE === $message->stopReason) {
+                if ($callCount >= self::MAX_MODEL_CALLS_PER_TURN) {
+                    $events[] = ['type' => self::EVENT_INTERRUPTED];
+
+                    break;
                 }
+
+                continue;
             }
 
             $toolUse = $message->toolCall;
@@ -244,10 +287,8 @@ class AssistantManager
         foreach ($history as $entry) {
             if ('assistant' === $entry['role']) {
                 $message = $this->readMessage($entry);
-                foreach ($message->texts as $text) {
-                    if ('' !== trim($text)) {
-                        $events[] = ['type' => self::EVENT_TEXT, 'text' => $text];
-                    }
+                foreach ($this->getTextEvents($message) as $event) {
+                    $events[] = $event;
                 }
 
                 $toolCall = $message->toolCall;
@@ -259,9 +300,21 @@ class AssistantManager
                         $events[] = [
                             'type' => self::EVENT_QUERY,
                             'toolUseId' => $toolCall->id,
+                            'tool' => null,
                             'title' => $this->getDisplayText($toolCall->input['title'] ?? ''),
                             'interpretation' => $this->getDisplayText($toolCall->input['interpretation'] ?? ''),
                             'sql' => (string) ($toolCall->input['sql'] ?? ''),
+                            'error' => null,
+                        ];
+                    } elseif (isset($this->applicationTools[$toolCall->name])) {
+                        // The title and the interpretation of a tool come with its result, which the page computes again when it displays it
+                        $events[] = [
+                            'type' => self::EVENT_QUERY,
+                            'toolUseId' => $toolCall->id,
+                            'tool' => $toolCall->name,
+                            'title' => null,
+                            'interpretation' => null,
+                            'sql' => null,
                             'error' => null,
                         ];
                     }
@@ -297,7 +350,7 @@ class AssistantManager
                     $events = $this->removeToolCallEvent($events, $toolResult['toolUseID']);
                 } elseif (self::TOOL_ASK_USER === $toolName) {
                     $events[] = ['type' => self::EVENT_USER_MESSAGE, 'text' => $toolResult['content']];
-                } elseif (self::TOOL_RUN_QUERY === $toolName && ($toolResult['isError'] ?? false)) {
+                } elseif ((self::TOOL_RUN_QUERY === $toolName || isset($this->applicationTools[$toolName])) && ($toolResult['isError'] ?? false)) {
                     $events = $this->setQueryEventError($events, $toolResult['toolUseID'], $toolResult['content']);
                 }
             }
@@ -363,7 +416,8 @@ class AssistantManager
     }
 
     /**
-     * Run again a query of a stored conversation, from the "toolUseId" given by getTimeline(), and return its event with its result as during the turn that ran it first.
+     * Run again a query, or a tool of the application, of a stored conversation, from the "toolUseId" given by getTimeline(), and return its event with its result as during the turn that
+     * ran it first. A tool the application does not offer anymore gives an event with an error.
      */
     public function runStoredQuery(array $history, string $toolUseId, int $maxRows = self::MAX_DISPLAYED_ROWS): array
     {
@@ -373,9 +427,18 @@ class AssistantManager
             }
 
             $toolCall = $this->readMessage($entry)->toolCall;
-            if (null !== $toolCall && self::TOOL_RUN_QUERY === $toolCall->name && $toolUseId === $toolCall->id) {
+            if (null === $toolCall || $toolUseId !== $toolCall->id || in_array($toolCall->name, [self::TOOL_ASK_USER, self::TOOL_SEARCH_PUBLIC_REFERENTIAL, self::TOOL_DESCRIBE_TABLES, self::TOOL_SEARCH_DOCUMENT_FIELDS, self::TOOL_LIST_VALUES], true)) {
+                continue;
+            }
+
+            if (self::TOOL_RUN_QUERY === $toolCall->name) {
                 return $this->getQueryEvent($toolCall->input, $maxRows) + ['toolUseId' => $toolUseId];
             }
+
+            $event = $this->getApplicationToolEvent($toolCall->name, $toolCall->input, $maxRows);
+            unset($event['modelMessage']);
+
+            return $event + ['toolUseId' => $toolUseId];
         }
 
         throw new \InvalidArgumentException(sprintf('The conversation holds no query "%s".', $toolUseId));
@@ -395,6 +458,47 @@ class AssistantManager
         }
 
         return $events;
+    }
+
+    /**
+     * The texts of a model message the user reads, each one with the web pages it cites.
+     */
+    private function getTextEvents(ModelMessage $message): array
+    {
+        $events = [];
+        foreach ($message->texts as $index => $text) {
+            if ('' !== trim($text)) {
+                $events[] = ['type' => self::EVENT_TEXT, 'text' => $text, 'sources' => $message->sources[$index] ?? []];
+            }
+        }
+
+        return $events;
+    }
+
+    /**
+     * The history as the model reads it: each request of the user starts with its date, so that the model understands the relative periods ("this month", "last November"...) whatever
+     * day the conversation goes on. The stored history keeps the request as the user typed it, and a request stored before the dates were recorded goes without one.
+     */
+    private function getModelHistory(array $history): array
+    {
+        return array_map(function (array $entry): array {
+            if ('user' !== $entry['role'] || !is_string($entry['content'])) {
+                return $entry;
+            }
+
+            $date = isset($entry['date']) ? \DateTimeImmutable::createFromFormat('!Y-m-d', $entry['date']) : false;
+            unset($entry['date']);
+            if (false !== $date) {
+                $entry['content'] = sprintf("[Date of this request: %s]\n\n%s", $date->format('l j F Y'), $entry['content']);
+            }
+
+            return $entry;
+        }, $history);
+    }
+
+    private function getToday(): \DateTimeImmutable
+    {
+        return $this->clock?->now() ?? new \DateTimeImmutable();
     }
 
     private function getQuestionEvent(ToolCall $toolUse): array
@@ -482,7 +586,9 @@ class AssistantManager
             self::TOOL_DESCRIBE_TABLES => ['type' => self::STEP_DESCRIBING_TABLES],
             self::TOOL_SEARCH_DOCUMENT_FIELDS => ['type' => self::STEP_SEARCHING_DOCUMENT_FIELDS, 'text' => $this->getDisplayText($toolUse->input['text'] ?? '')],
             self::TOOL_LIST_VALUES => ['type' => self::STEP_LISTING_VALUES],
-            default => ['type' => self::STEP_THINKING],
+            default => isset($this->applicationTools[$toolUse->name])
+                ? ['type' => self::STEP_RUNNING_TOOL, 'title' => $this->applicationTools[$toolUse->name]->getProgressLabel()]
+                : ['type' => self::STEP_THINKING],
         };
     }
 
@@ -499,8 +605,77 @@ class AssistantManager
             self::TOOL_DESCRIBE_TABLES => $this->describeTables($toolUse->id, $toolUse->input),
             self::TOOL_SEARCH_DOCUMENT_FIELDS => $this->searchDocumentFields($toolUse->id, $toolUse->input),
             self::TOOL_LIST_VALUES => $this->listValues($toolUse->id, $toolUse->input),
-            default => [$this->getToolResult($toolUse->id, sprintf('Unknown tool "%s".', $toolUse->name), true), null],
+            default => isset($this->applicationTools[$toolUse->name])
+                ? $this->runApplicationTool($toolUse)
+                : [$this->getToolResult($toolUse->id, sprintf('Unknown tool "%s".', $toolUse->name), true), null],
         };
+    }
+
+    /**
+     * Run a tool of the application: its table is displayed like a query result, the model only reading the message of the tool, or whether it found anything when the application allows
+     * it, never a row.
+     */
+    private function runApplicationTool(ToolCall $toolUse): array
+    {
+        $event = $this->getApplicationToolEvent($toolUse->name, $toolUse->input, self::MAX_DISPLAYED_ROWS) + ['toolUseId' => $toolUse->id];
+        if (null !== $event['error']) {
+            return [$this->getToolResult($toolUse->id, $event['error'], true), $event];
+        }
+
+        $modelMessage = $event['modelMessage'] ?? null;
+        unset($event['modelMessage']);
+        if (null === $modelMessage) {
+            $modelMessage = $this->reportEmptyResults && [] === $event['result']['rows'] ? self::EMPTY_TOOL_RESULT : self::TOOL_SUCCESS_RESULT;
+        }
+
+        return [$this->getToolResult($toolUse->id, $modelMessage), $event];
+    }
+
+    /**
+     * Run a tool of the application from its input and describe it for the display like a query: its title, its interpretation and its table, at most $maxRows rows of it, or its error.
+     */
+    private function getApplicationToolEvent(string $name, array $input, int $maxRows): array
+    {
+        $event = [
+            'type' => self::EVENT_QUERY,
+            'tool' => $name,
+            'input' => $input,
+            'title' => null,
+            'interpretation' => null,
+            'sql' => null,
+            'result' => null,
+            'error' => null,
+            'output' => self::OUTPUT_TABLE,
+            'answer' => null,
+            'chart' => null,
+        ];
+
+        $tool = $this->applicationTools[$name] ?? null;
+        if (null === $tool) {
+            return ['error' => self::UNAVAILABLE_TOOL_RESULT] + $event;
+        }
+
+        try {
+            $toolResult = $tool->run($input);
+        } catch (\InvalidArgumentException $exception) {
+            return ['error' => $exception->getMessage()] + $event;
+        }
+
+        if ($toolResult->isError) {
+            return ['error' => (string) $toolResult->modelMessage] + $event;
+        }
+
+        return [
+            'title' => (string) $toolResult->title,
+            'interpretation' => (string) $toolResult->interpretation,
+            'result' => [
+                'columns' => $toolResult->columns,
+                'rows' => array_slice($toolResult->rows, 0, $maxRows),
+                'truncated' => count($toolResult->rows) > $maxRows,
+                'codedColumns' => [],
+            ],
+            'modelMessage' => $toolResult->modelMessage,
+        ] + $event;
     }
 
     private function runQuery(string $toolUseId, array $input): array
@@ -531,6 +706,7 @@ class AssistantManager
     {
         $event = [
             'type' => self::EVENT_QUERY,
+            'tool' => null,
             'title' => $this->getDisplayText($input['title'] ?? ''),
             'interpretation' => $this->getDisplayText($input['interpretation'] ?? ''),
             'sql' => (string) ($input['sql'] ?? ''),
@@ -708,12 +884,15 @@ class AssistantManager
         $usage['outputTokens'] += $outputTokens;
         $usage['cacheCreationInputTokens'] += $cacheCreationInputTokens;
         $usage['cacheReadInputTokens'] += $cacheReadInputTokens;
+        $usage['webSearchRequests'] += $message->webSearchRequests;
         $usage['cost'] += (
             $inputTokens * $prices['input']
             + $cacheCreationInputTokens * $prices['cacheWrite']
             + $cacheReadInputTokens * $prices['cacheRead']
             + $outputTokens * $prices['output']
-        ) / 1000000;
+        ) / 1000000
+            // The web searches the API ran are billed per search, the pages they return being counted in the input tokens
+            + $message->webSearchRequests * ($prices['webSearch'] ?? 0.0);
     }
 
     /**
@@ -733,7 +912,7 @@ class AssistantManager
                     'type' => 'object',
                     'properties' => [
                         'question' => ['type' => 'string', 'description' => 'The question, in the language of the user, short and without any technical term.'],
-                        'options' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Two to four short answers in the language of the user, the recommended one first.'],
+                        'options' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Two to four short answers in the language of the user, the recommended one first; none for an open question whose answer the user types (a name, a number, a date).'],
                     ],
                     'required' => ['question', 'options'],
                     'additionalProperties' => false,
@@ -839,6 +1018,12 @@ class AssistantManager
                     'additionalProperties' => false,
                 ],
             ]] : []),
+            ...array_values(array_map(fn (AssistantToolInterface $tool) => [
+                'name' => $tool->getName(),
+                'description' => $tool->getDescription(),
+                'strict' => true,
+                'inputSchema' => $tool->getInputSchema(),
+            ], $this->applicationTools)),
         ];
     }
 }

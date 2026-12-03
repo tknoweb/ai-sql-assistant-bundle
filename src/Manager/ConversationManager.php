@@ -262,13 +262,17 @@ class ConversationManager
     }
 
     /**
-     * Events of a turn as they are logged: a query keeps its SQL, interpretation, format and error, but neither its rows nor its answer sentence, which hold database values.
+     * Events of a turn as they are logged: a query keeps its SQL, interpretation, format and error, but neither its rows nor its answer sentence, which hold database values. A tool of the
+     * application keeps its name and the input the model gave, without the title and the interpretation the application writes from its data.
      */
     private function getLoggedEvents(array $events): array
     {
         return array_map(function (array $event) {
             if (AssistantManager::EVENT_QUERY === $event['type']) {
                 unset($event['result'], $event['answer']);
+                if (null !== ($event['tool'] ?? null)) {
+                    unset($event['title'], $event['interpretation']);
+                }
             }
 
             return $event;

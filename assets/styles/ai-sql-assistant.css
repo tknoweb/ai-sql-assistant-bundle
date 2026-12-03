@@ -54,3 +54,22 @@
 .ai-sql-assistant-sql {
   white-space: pre-wrap;
 }
+
+/* Answers of the model written in Markdown: no margin after their last block, and their tables scroll rather than widen the bubble */
+.ai-sql-assistant-markdown > :last-child,
+.ai-sql-assistant-markdown > p:last-of-type {
+  margin-bottom: 0;
+}
+
+.ai-sql-assistant-markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  margin-bottom: 0.5rem;
+}
+
+.ai-sql-assistant-markdown th,
+.ai-sql-assistant-markdown td {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--bs-border-color);
+}

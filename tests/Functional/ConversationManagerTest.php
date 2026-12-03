@@ -12,6 +12,7 @@ use Tknoweb\AiSqlAssistantBundle\Provider\ModelProviderException;
 use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\Entity\Conversation;
 use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\Entity\ConversationExchange;
 use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\ScriptedModelProvider;
+use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\StoreTool;
 use Tknoweb\AiSqlAssistantBundle\Tests\Fixtures\TestKernel;
 
 /**
@@ -84,6 +85,29 @@ class ConversationManagerTest extends FunctionalTestCase
         foreach ([$conversation->getHistory(), $exchanges[0]->getResponse(), $exchanges[1]->getResponse()] as $stored) {
             $this->assertStringNotContainsString('Alpha store', json_encode($stored, JSON_THROW_ON_ERROR));
         }
+    }
+
+    public function testLogsAToolOfTheApplicationWithTheInputOfTheModelOnly(): void
+    {
+        $conversation = $this->conversationManager->createConversation($this->getUser('alice'), TestKernel::MODEL_KEY, 'Which stores in Lyon?');
+        $this->getProvider()->queue(
+            ScriptedModelProvider::toolCall('toolu_t', StoreTool::NAME, ['city' => 'Lyon', 'mode' => null]),
+            ScriptedModelProvider::text('Here they are.'),
+        );
+
+        $events = $this->conversationManager->continueConversation($conversation, 'Which stores in Lyon?');
+        $this->assertSame(StoreTool::STORED_VALUE, $events[0]['result']['rows'][0]['store']);
+
+        $this->getEntityManager()->clear();
+        $exchange = $this->getEntityManager()->getRepository(ConversationExchange::class)->findOneBy([]);
+        $loggedTool = $exchange->getResponse()[0];
+        $this->assertSame(StoreTool::NAME, $loggedTool['tool']);
+        $this->assertSame(['city' => 'Lyon', 'mode' => null], $loggedTool['input']);
+        // The title and the interpretation the application writes from its data stay out of the log, like the rows
+        foreach (['result', 'answer', 'title', 'interpretation'] as $key) {
+            $this->assertArrayNotHasKey($key, $loggedTool, $key);
+        }
+        $this->assertStringNotContainsString(StoreTool::STORED_VALUE, json_encode($exchange->getResponse(), JSON_THROW_ON_ERROR));
     }
 
     public function testRunsARequestedTurnOnceSavingEachStepAtOnce(): void

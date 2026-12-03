@@ -6,7 +6,20 @@
     </div>
 {% elseif event.type == 'text' %}
     <div class="d-flex mb-3">
-        <div class="rounded-3 bg-body-tertiary px-3 py-2 ai-sql-assistant-bubble">{{ event.text|nl2br }}</div>
+        <div class="rounded-3 bg-body-tertiary px-3 py-2 ai-sql-assistant-bubble ai-sql-assistant-markdown">
+            {{ event.text|ai_sql_assistant_markdown }}
+            {# The web pages the text cites, found by a web search of the model #}
+            {% if (event.sources ?? []) is not empty %}
+                <div class="small text-body-secondary border-top pt-2 mt-2">
+                    <div class="fw-semibold">{{ 'sources'|trans }}</div>
+                    <ol class="mb-0 ps-3">
+                        {% for source in event.sources %}
+                            <li><a href="{{ source.url }}" target="_blank" rel="noopener noreferrer">{{ source.title }}</a></li>
+                        {% endfor %}
+                    </ol>
+                </div>
+            {% endif %}
+        </div>
     </div>
 {% elseif event.type == 'question' %}
     <div class="d-flex mb-3">
@@ -31,8 +44,11 @@
     {# A failed query is left out: the assistant corrected it or explained the problem in its own message #}
     <div class="card mb-3">
         <div class="card-body">
-            <h3 class="h6 mb-1">{{ event.title }}</h3>
-            <p class="text-body-secondary mb-3">{{ event.interpretation }}</p>
+            {# A tool of the application gives its title and its interpretation with its result, inside the frame #}
+            {% if (event.tool ?? null) is null %}
+                <h3 class="h6 mb-1">{{ event.title }}</h3>
+                <p class="text-body-secondary mb-3">{{ event.interpretation }}</p>
+            {% endif %}
 
             {# The result is never stored: its own frame runs the query again, lazily, so that the page does not wait for every query of the conversation. Permanent, so that a result
                already shown is kept when the main column reloads rather than run again #}
@@ -46,10 +62,12 @@
                 </div>
             </turbo-frame>
 
-            <details class="mt-3 small">
-                <summary class="text-body-secondary">{{ 'showQuery'|trans }}</summary>
-                <pre class="mb-0 mt-2 ai-sql-assistant-sql">{{ event.sql }}</pre>
-            </details>
+            {% if event.sql is not null %}
+                <details class="mt-3 small">
+                    <summary class="text-body-secondary">{{ 'showQuery'|trans }}</summary>
+                    <pre class="mb-0 mt-2 ai-sql-assistant-sql">{{ event.sql }}</pre>
+                </details>
+            {% endif %}
         </div>
     </div>
 {% elseif event.type == 'refusal' %}

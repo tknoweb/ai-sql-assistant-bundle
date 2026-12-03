@@ -26,6 +26,9 @@ class EvaluationManager
         ['id' => 'output', 'label' => 'Output', 'kind' => 'binary'],
         ['id' => 'referential', 'label' => 'Referential', 'kind' => 'binary'],
         ['id' => 'tools', 'label' => 'Tool budget', 'kind' => 'binary'],
+        ['id' => 'applicationTool', 'label' => 'Application tool', 'kind' => 'binary'],
+        ['id' => 'webSearch', 'label' => 'Web search', 'kind' => 'binary'],
+        ['id' => 'text', 'label' => 'Expected text', 'kind' => 'binary'],
     ];
 
     private const PERF_FIELDS = [
@@ -85,9 +88,23 @@ class EvaluationManager
                 throw new \InvalidArgumentException(sprintf('The test case "%s" needs a maxToolCalls that is a positive or zero integer.', $caseId));
             }
 
-            foreach ($case['sqlMustContain'] ?? [] as $pattern) {
-                if (false === @preg_match($this->getPatternRegex($pattern), '')) {
-                    throw new \InvalidArgumentException(sprintf('The test case "%s" holds an invalid SQL pattern "%s".', $caseId, $pattern));
+            if (isset($case['expectTool']) && (!is_string($case['expectTool']) || '' === $case['expectTool'])) {
+                throw new \InvalidArgumentException(sprintf('The test case "%s" needs an expectTool that is the name of a tool of the application.', $caseId));
+            }
+
+            if (isset($case['toolInputMustContain']) && !isset($case['expectTool'])) {
+                throw new \InvalidArgumentException(sprintf('The test case "%s" checks the input of a tool without naming it in expectTool.', $caseId));
+            }
+
+            if (isset($case['expectWebSearch']) && !is_bool($case['expectWebSearch'])) {
+                throw new \InvalidArgumentException(sprintf('The test case "%s" needs an expectWebSearch that is a boolean.', $caseId));
+            }
+
+            foreach (['sqlMustContain' => 'SQL', 'toolInputMustContain' => 'tool input', 'textMustContain' => 'text'] as $patternField => $patternLabel) {
+                foreach ($case[$patternField] ?? [] as $pattern) {
+                    if (false === @preg_match($this->getPatternRegex($pattern), '')) {
+                        throw new \InvalidArgumentException(sprintf('The test case "%s" holds an invalid %s pattern "%s".', $caseId, $patternLabel, $pattern));
+                    }
                 }
             }
         }
@@ -104,7 +121,7 @@ class EvaluationManager
         $answers = $case['answers'] ?? [];
         $history = [];
         $events = [];
-        $usage = ['models' => [], 'inputTokens' => 0, 'outputTokens' => 0, 'cacheCreationInputTokens' => 0, 'cacheReadInputTokens' => 0, 'cost' => 0.0];
+        $usage = ['models' => [], 'inputTokens' => 0, 'outputTokens' => 0, 'cacheCreationInputTokens' => 0, 'cacheReadInputTokens' => 0, 'cost' => 0.0, 'webSearchRequests' => 0];
         $userInput = $case['question'];
         $status = self::STATUS_OK;
 
@@ -148,9 +165,19 @@ class EvaluationManager
     public function grade(array $case, array $run): array
     {
         $types = array_column($run['events'], 'type');
-        $queries = array_values(array_filter($run['events'], fn (array $event) => AssistantManager::EVENT_QUERY === $event['type']));
+        // The tools of the application are displayed like queries, but graded apart
+        $queries = array_values(array_filter($run['events'], fn (array $event) => AssistantManager::EVENT_QUERY === $event['type'] && null === ($event['tool'] ?? null)));
         $successfulQueries = array_values(array_filter($queries, fn (array $event) => null === $event['error']));
         $lastQuery = end($successfulQueries) ?: null;
+        $expectedTool = $case['expectTool'] ?? null;
+        $expectedToolRuns = array_values(array_filter(
+            $run['events'],
+            fn (array $event) => AssistantManager::EVENT_QUERY === $event['type'] && null !== $expectedTool && $expectedTool === ($event['tool'] ?? null) && null === $event['error']
+        ));
+        $lastToolRun = end($expectedToolRuns) ?: null;
+        $lastToolInput = null !== $lastToolRun ? json_encode($lastToolRun['input'] ?? [], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) : '';
+        $texts = implode("\n\n", array_column(array_filter($run['events'], fn (array $event) => AssistantManager::EVENT_TEXT === $event['type']), 'text'));
+        $webSearchCount = $run['usage']['webSearchRequests'] ?? 0;
         $questionCount = count(array_keys($types, AssistantManager::EVENT_QUESTION, true));
         $toolCallCounts = $this->assistantManager->getToolCallCounts($run['history']);
         $searchCount = $toolCallCounts[AssistantManager::TOOL_SEARCH_PUBLIC_REFERENTIAL] ?? 0;
@@ -165,6 +192,9 @@ class EvaluationManager
             'output' => !$case['expectQuery'] || !isset($case['expectedOutput']) || (null !== $lastQuery && $case['expectedOutput'] === $lastQuery['output']),
             'referential' => !($case['expectReferentialSearch'] ?? false) || $searchCount > 0,
             'tools' => !isset($case['maxToolCalls']) || array_sum($toolCallCounts) <= $case['maxToolCalls'],
+            'applicationTool' => null === $expectedTool || (null !== $lastToolRun && [] === $this->getMissingPatterns($case['toolInputMustContain'] ?? [], $lastToolInput)),
+            'webSearch' => !isset($case['expectWebSearch']) || ($webSearchCount > 0) === $case['expectWebSearch'],
+            'text' => [] === $this->getMissingPatterns($case['textMustContain'] ?? [], $texts),
         ];
         $grade = ['pass' => !$refused && self::STATUS_OK === $run['status'] && !in_array(false, $grade, true)] + $grade;
 
@@ -175,7 +205,10 @@ class EvaluationManager
                 'queryCount' => count($queries),
                 'failedQueryCount' => count($queries) - count($successfulQueries),
                 'referentialSearchCount' => $searchCount,
+                'webSearchCount' => $webSearchCount,
                 'refused' => $refused,
+                'lastToolInput' => null !== $lastToolRun ? ($lastToolRun['input'] ?? []) : null,
+                'missingTextPatterns' => $this->getMissingPatterns($case['textMustContain'] ?? [], $texts),
                 'lastQuery' => null !== $lastQuery ? [
                     'title' => $lastQuery['title'],
                     'interpretation' => $lastQuery['interpretation'],
@@ -270,9 +303,9 @@ class EvaluationManager
         $this->filesystem->dumpFile($this->outputDirectory.'/_state.json', json_encode(['metrics' => self::METRICS, 'perf_fields' => self::PERF_FIELDS], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
     }
 
-    private function getMissingPatterns(array $patterns, string $sql): array
+    private function getMissingPatterns(array $patterns, string $subject): array
     {
-        return array_values(array_filter($patterns, fn (string $pattern) => 1 !== preg_match($this->getPatternRegex($pattern), $sql)));
+        return array_values(array_filter($patterns, fn (string $pattern) => 1 !== preg_match($this->getPatternRegex($pattern), $subject)));
     }
 
     private function getPatternRegex(string $pattern): string
@@ -283,8 +316,8 @@ class EvaluationManager
     private function addUsage(array $usage, array $turnUsage): array
     {
         $usage['models'] = array_values(array_unique(array_merge($usage['models'], $turnUsage['models'])));
-        foreach (['inputTokens', 'outputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens', 'cost'] as $key) {
-            $usage[$key] += $turnUsage[$key];
+        foreach (['inputTokens', 'outputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens', 'cost', 'webSearchRequests'] as $key) {
+            $usage[$key] = ($usage[$key] ?? 0) + ($turnUsage[$key] ?? 0);
         }
 
         return $usage;

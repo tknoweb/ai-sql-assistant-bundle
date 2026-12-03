@@ -10,6 +10,7 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\DependencyInjection\ServiceLocator;
 use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
+use Tknoweb\AiSqlAssistantBundle\Contract\AssistantToolInterface;
 use Tknoweb\AiSqlAssistantBundle\Contract\JsonKeyVocabularyInterface;
 use Tknoweb\AiSqlAssistantBundle\Contract\ReferentialProviderInterface;
 use Tknoweb\AiSqlAssistantBundle\Provider\AnthropicProvider;
@@ -25,6 +26,8 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 class TknowebAiSqlAssistantBundle extends AbstractBundle
 {
     public const JSON_KEY_VOCABULARY_TAG = 'tknoweb_ai_sql_assistant.json_key_vocabulary';
+    // Services implementing AssistantToolInterface, offered to the model besides the tools of the bundle
+    public const TOOL_TAG = 'tknoweb_ai_sql_assistant.tool';
 
     public const PROVIDER_ANTHROPIC = 'anthropic';
     public const PROVIDER_OPENAI_COMPATIBLE = 'openai_compatible';
@@ -65,6 +68,12 @@ class TknowebAiSqlAssistantBundle extends AbstractBundle
                             ->booleanNode('strict_tools')->info('"openai_compatible": whether the API supports strict tool schemas')->defaultTrue()->end()
                             ->scalarNode('reasoning_effort')->info('"openai_compatible": reasoning effort of a reasoning model, null to leave it out')->defaultNull()->end()
                             ->floatNode('timeout')->info('"openai_compatible": seconds an answer may take')->defaultValue(120.0)->end()
+                            ->integerNode('web_search_max_uses')
+                                ->info('"anthropic": web searches the model may run for a single answer, the API running them itself, 0 to leave the web search out. The pages it reads are public, and the search queries leave for the search engine of the API')
+                                ->defaultValue(0)
+                                ->min(0)
+                            ->end()
+                            ->floatNode('web_search_price')->info('"anthropic": price of a web search in dollars, 10 dollars per 1,000 searches as published by Anthropic in December 2026')->defaultValue(0.01)->min(0)->end()
                         ->end()
                         ->validate()
                             ->ifTrue(fn (array $provider) => self::PROVIDER_OPENAI_COMPATIBLE === $provider['type'] && null === $provider['base_url'])
@@ -73,6 +82,10 @@ class TknowebAiSqlAssistantBundle extends AbstractBundle
                         ->validate()
                             ->ifTrue(fn (array $provider) => self::PROVIDER_SERVICE === $provider['type'] && null === $provider['service'])
                             ->thenInvalid('A "service" provider needs a "service".')
+                        ->end()
+                        ->validate()
+                            ->ifTrue(fn (array $provider) => self::PROVIDER_ANTHROPIC !== $provider['type'] && $provider['web_search_max_uses'] > 0)
+                            ->thenInvalid('Only an "anthropic" provider runs web searches: leave "web_search_max_uses" out of the other ones.')
                         ->end()
                     ->end()
                 ->end()
@@ -146,6 +159,10 @@ class TknowebAiSqlAssistantBundle extends AbstractBundle
                         ->arrayNode('json_paths')->info('Generic paths of the flattened JSON values, as the field search gives them')->scalarPrototype()->end()->end()
                     ->end()
                 ->end()
+                ->booleanNode('general_questions')
+                    ->info('Answer the questions of the domain of the application that need none of its data (its vocabulary, its techniques, its regulations...), from the knowledge of the model or a web search of its provider, instead of refusing them: the requests outside the domain are still refused')
+                    ->defaultFalse()
+                ->end()
                 ->booleanNode('report_empty_results')->info('Tell the model when a query returns no row, so that it checks its filters: all it then learns of a result, which it never sees otherwise')->defaultFalse()->end()
                 ->arrayNode('chart')
                     ->addDefaultsIfNotSet()
@@ -183,6 +200,7 @@ class TknowebAiSqlAssistantBundle extends AbstractBundle
                 'output' => $model['output_price'],
                 'cacheWrite' => $model['cache_write_price'] ?? $model['input_price'] * $cacheRatios['write'],
                 'cacheRead' => $model['cache_read_price'] ?? $model['input_price'] * $cacheRatios['read'],
+                'webSearch' => $provider['web_search_max_uses'] > 0 ? $provider['web_search_price'] : 0.0,
             ];
         }
 
@@ -193,7 +211,7 @@ class TknowebAiSqlAssistantBundle extends AbstractBundle
         $parameters = $container->parameters();
         $parameters->set('tknoweb_ai_sql_assistant.models', $models);
         $parameters->set('tknoweb_ai_sql_assistant.model_prices', $modelPrices);
-        foreach (['default_model', 'access_attribute', 'route_name_prefix', 'csrf_token_id', 'base_template', 'entities', 'json_value_view', 'prompt', 'coded_columns', 'coded_values_translation_domain', 'column_label_translation_prefix', 'locale', 'max_decimals', 'unflattened_json_entities', 'report_empty_results'] as $key) {
+        foreach (['default_model', 'access_attribute', 'route_name_prefix', 'csrf_token_id', 'base_template', 'entities', 'json_value_view', 'prompt', 'coded_columns', 'coded_values_translation_domain', 'column_label_translation_prefix', 'locale', 'max_decimals', 'unflattened_json_entities', 'general_questions', 'report_empty_results'] as $key) {
             $parameters->set('tknoweb_ai_sql_assistant.'.$key, $config[$key]);
         }
         foreach (['entities', 'tables', 'fields', 'field_attributes'] as $key) {
@@ -215,6 +233,7 @@ class TknowebAiSqlAssistantBundle extends AbstractBundle
         }
 
         $builder->registerForAutoconfiguration(JsonKeyVocabularyInterface::class)->addTag(self::JSON_KEY_VOCABULARY_TAG);
+        $builder->registerForAutoconfiguration(AssistantToolInterface::class)->addTag(self::TOOL_TAG);
     }
 
     /**
@@ -232,6 +251,7 @@ class TknowebAiSqlAssistantBundle extends AbstractBundle
                     $provider['effort'],
                     $provider['thinking'],
                     $provider['server_fallback'],
+                    $provider['web_search_max_uses'],
                 ]),
                 self::PROVIDER_OPENAI_COMPATIBLE => $services->set($serviceId, OpenAiCompatibleProvider::class)->args([
                     service('http_client'),
